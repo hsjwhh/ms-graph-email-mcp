@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": [
+    "src/index.js"
+  ],
+  "cwd": "/absolute/path/to/ms-graph-email-mcp"
+}

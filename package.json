@@ -1,0 +1,18 @@
+{
+  "name": "ms-graph-email-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Professional MCP server for reading and sending Microsoft 365 email via Microsoft Graph.",
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node --check src/index.js && node --check src/graph.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "dotenv": "^16.4.5"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
