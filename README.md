@@ -6,10 +6,15 @@
 
 - `list_mail_folders`: 列出邮箱文件夹
 - `list_messages`: 列出指定文件夹邮件，支持分页、未读过滤、收件时间范围
+- `list_messages_next`: 使用 Graph 返回的完整 `@odata.nextLink` 继续翻页
 - `get_message`: 获取单封邮件详情
 - `search_messages`: 按关键字搜索邮件，支持分页和时间范围
+- `search_messages_next`: 使用 Graph 返回的完整 `@odata.nextLink` 继续翻页
 - `list_attachments`: 列出邮件附件元数据
 - `download_attachment`: 下载附件内容
+- `attach_small_file`: 直接追加 3 MB 以下文件附件
+- `create_attachment_upload_session`: 为 3 MB 到 150 MB 附件创建上传会话
+- `upload_attachment_chunk`: 按块上传大附件
 - `send_mail`: 直接发送邮件
 - `create_draft`: 创建草稿
 - `update_draft`: 更新草稿内容、收件人或附件
@@ -28,6 +33,8 @@
 - `MS_MAILBOX_USER`: 要操作的邮箱地址或用户主体名，例如 `alice@contoso.com`
 - `MS_GRAPH_SCOPE`: 可选，默认 `https://graph.microsoft.com/.default`
 - `MS_AUTHORITY_HOST`: 可选，默认 `https://login.microsoftonline.com`
+- `MS_ALLOWED_TO_ADDRESSES`: 可选，允许发送到的邮箱白名单，逗号分隔
+- `MS_ALLOWED_TO_DOMAINS`: 可选，允许发送到的域名白名单，逗号分隔
 
 ## Azure / Graph 权限要求
 
@@ -35,9 +42,14 @@
 
 - `Mail.ReadWrite`
 - `Mail.Send`
-- `User.Read.All`
 
 如果需要搜索、移动、删除、草稿更新等能力，`Mail.ReadWrite` 是核心权限。
+如果只需要发送已存在草稿，`Mail.Send` 单独也可以工作；但本服务涉及读写草稿与邮件，所以通常仍需要 `Mail.ReadWrite`。
+
+生产环境建议：
+
+- 按 Microsoft Learn 建议，使用 Exchange mailbox access policy 或 application access policy，把应用权限限制到特定邮箱，而不是整个租户。
+- 同时保留 `MS_ALLOWED_TO_ADDRESSES` / `MS_ALLOWED_TO_DOMAINS`，作为服务侧的第二层收件人控制。
 
 ## 启动
 
@@ -104,13 +116,20 @@ MS_AUTHORITY_HOST=https://login.microsoftonline.com
 
 ## 常用调用示例
 
-分页读取收件箱：
+分页读取收件箱第一页：
 
 ```json
 {
   "folder_id": "inbox",
-  "top": 20,
-  "skip": 20
+  "top": 20
+}
+```
+
+继续下一页：
+
+```json
+{
+  "next_link": "https://graph.microsoft.com/v1.0/users/..."
 }
 ```
 
@@ -131,9 +150,18 @@ MS_AUTHORITY_HOST=https://login.microsoftonline.com
 2. 再调用 `download_attachment`
 3. 返回值里的 `contentBytesBase64` 就是附件内容
 
+上传大附件：
+
+1. 先创建或找到目标 draft `message_id`
+2. 调用 `create_attachment_upload_session`
+3. 按返回的 `uploadUrl` 多次调用 `upload_attachment_chunk`
+4. 每个 chunk 建议不超过 4 MB
+5. 返回 `status: completed` 时表示附件已上传完成
+
 ## 说明
 
 - 服务默认通过 `stdio` 暴露 MCP。
-- `search_messages` 使用 Microsoft Graph `$search`，会自动带 `ConsistencyLevel: eventual`。
-- 附件当前支持标准文件附件，内容通过 `content_bytes_base64` 传入。
+- `list_messages_next` 和 `search_messages_next` 优先遵循 Microsoft Graph 的 `@odata.nextLink` 分页建议。
+- `search_messages` 使用 Microsoft Graph `$search`，会自动带 `ConsistencyLevel: eventual`。该接口本身最多返回 1000 条结果，深分页受 Graph 限制。
+- 小附件可直接追加；3 MB 到 150 MB 的附件应使用 upload session。
 - 建议不要提交真实 `.env`。

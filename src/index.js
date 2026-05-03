@@ -36,7 +36,7 @@ const TOOLS = [
   },
   {
     name: "list_messages",
-    description: "List recent messages in a mail folder such as inbox, drafts, sentitems, or deleteditems.",
+    description: "List recent messages in a mail folder such as inbox, drafts, sentitems, or deleteditems. Prefer next_link pagination over manual skip.",
     inputSchema: {
       type: "object",
       properties: {
@@ -56,6 +56,17 @@ const TOOLS = [
     },
   },
   {
+    name: "list_messages_next",
+    description: "Continue a previous list_messages call using the full @odata.nextLink URL returned by Microsoft Graph.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        next_link: { type: "string" },
+      },
+      required: ["next_link"],
+    },
+  },
+  {
     name: "get_message",
     description: "Get full details for a message, including recipients and body.",
     inputSchema: {
@@ -68,7 +79,7 @@ const TOOLS = [
   },
   {
     name: "search_messages",
-    description: "Search messages by keyword with Microsoft Graph search.",
+    description: "Search messages by keyword with Microsoft Graph search. Prefer next_link pagination over manual skip.",
     inputSchema: {
       type: "object",
       properties: {
@@ -86,6 +97,19 @@ const TOOLS = [
         },
       },
       required: ["query"],
+    },
+  },
+  {
+    name: "search_messages_next",
+    description: "Continue a previous search_messages call using the full @odata.nextLink URL returned by Microsoft Graph.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        next_link: { type: "string" },
+        received_after: { type: "string" },
+        received_before: { type: "string" },
+      },
+      required: ["next_link"],
     },
   },
   {
@@ -109,6 +133,51 @@ const TOOLS = [
         attachment_id: { type: "string" },
       },
       required: ["message_id", "attachment_id"],
+    },
+  },
+  {
+    name: "attach_small_file",
+    description: "Attach a small file directly to a draft or message. Use create_attachment_upload_session for files 3 MB and larger.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_id: { type: "string" },
+        name: { type: "string" },
+        content_bytes_base64: { type: "string" },
+        content_type: { type: "string" },
+      },
+      required: ["message_id", "name", "content_bytes_base64"],
+    },
+  },
+  {
+    name: "create_attachment_upload_session",
+    description: "Create a Microsoft Graph upload session for a large attachment between 3 MB and 150 MB.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_id: { type: "string" },
+        name: { type: "string" },
+        size_bytes: { type: "integer", minimum: 3145728, maximum: 157286400 },
+        content_type: { type: "string" },
+        is_inline: { type: "boolean" },
+        content_id: { type: "string" },
+      },
+      required: ["message_id", "name", "size_bytes"],
+    },
+  },
+  {
+    name: "upload_attachment_chunk",
+    description: "Upload one attachment chunk to a Graph upload session using the opaque uploadUrl returned by create_attachment_upload_session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        upload_url: { type: "string" },
+        start_byte: { type: "integer", minimum: 0 },
+        end_byte: { type: "integer", minimum: 0 },
+        total_bytes: { type: "integer", minimum: 1 },
+        content_bytes_base64: { type: "string" },
+      },
+      required: ["upload_url", "start_byte", "end_byte", "total_bytes", "content_bytes_base64"],
     },
   },
   {
@@ -248,7 +317,7 @@ const TOOLS = [
   },
   {
     name: "delete_message",
-    description: "Delete a message from the configured mailbox.",
+    description: "Delete a message from the configured mailbox. Moves to Deleted Items; a second delete is permanent and unrecoverable. Use move_message to archive instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -350,6 +419,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           receivedBefore: args.received_before,
         }));
 
+      case "list_messages_next":
+        return responseJson(await client.listMessagesByNextLink(args.next_link));
+
       case "get_message":
         return responseJson(await client.getMessage(args.message_id));
 
@@ -363,11 +435,30 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           receivedBefore: args.received_before,
         }));
 
+      case "search_messages_next":
+        return responseJson(await client.searchMessagesByNextLink(args.next_link, {
+          receivedAfter: args.received_after,
+          receivedBefore: args.received_before,
+        }));
+
       case "list_attachments":
         return responseJson(await client.listAttachments(args.message_id));
 
       case "download_attachment":
         return responseJson(await client.getAttachment(args.message_id, args.attachment_id));
+
+      case "attach_small_file":
+        return responseJson(await client.addAttachment(args.message_id, {
+          name: args.name,
+          content_type: args.content_type,
+          content_bytes_base64: args.content_bytes_base64,
+        }));
+
+      case "create_attachment_upload_session":
+        return responseJson(await client.createAttachmentUploadSession(args.message_id, args));
+
+      case "upload_attachment_chunk":
+        return responseJson(await client.uploadAttachmentChunk(args.upload_url, args));
 
       case "send_mail":
         return responseJson(await client.sendMail(client.buildMessagePayload(args)));

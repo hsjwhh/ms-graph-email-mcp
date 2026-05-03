@@ -3,6 +3,11 @@ import "dotenv/config";
 const DEFAULT_SCOPE = "https://graph.microsoft.com/.default";
 const DEFAULT_AUTHORITY_HOST = "https://login.microsoftonline.com";
 const GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0";
+const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Env helpers
+// ---------------------------------------------------------------------------
 
 function requireEnv(name) {
   const value = process.env[name];
@@ -15,6 +20,103 @@ function requireEnv(name) {
 function trimSlashes(value) {
   return value.replace(/\/+$/, "");
 }
+
+// ---------------------------------------------------------------------------
+// Recipient allowlist
+// Reads MS_ALLOWED_TO_ADDRESSES and MS_ALLOWED_TO_DOMAINS from env once.
+// ---------------------------------------------------------------------------
+
+function loadAllowlist() {
+  const rawAddresses = process.env.MS_ALLOWED_TO_ADDRESSES || "";
+  const rawDomains = process.env.MS_ALLOWED_TO_DOMAINS || "";
+
+  const addresses = rawAddresses
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const domains = rawDomains
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  return { addresses, domains };
+}
+
+const ALLOWLIST = loadAllowlist();
+
+/**
+ * Returns true if the given email address is permitted by the allowlist.
+ * Both MS_ALLOWED_TO_ADDRESSES and MS_ALLOWED_TO_DOMAINS are checked.
+ * If both lists are empty the address is rejected (fail-closed).
+ */
+function isAddressAllowed(address) {
+  if (!address) return false;
+  const lower = address.trim().toLowerCase();
+
+  if (ALLOWLIST.addresses.includes(lower)) return true;
+
+  const atIdx = lower.indexOf("@");
+  if (atIdx !== -1) {
+    const domain = lower.slice(atIdx + 1);
+    if (ALLOWLIST.domains.some((d) => domain === d || domain.endsWith("." + d))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Collects all recipient addresses from a message payload (to/cc/bcc) and
+ * throws a descriptive error if any address is not on the allowlist.
+ * Only called for outbound operations (send, draft, reply).
+ */
+function assertRecipientsAllowed(payload) {
+  if (ALLOWLIST.addresses.length === 0 && ALLOWLIST.domains.length === 0) {
+    throw new Error(
+      "Outbound mail is disabled: set MS_ALLOWED_TO_ADDRESSES or MS_ALLOWED_TO_DOMAINS in your .env to enable sending."
+    );
+  }
+
+  const fields = [
+    { key: "toRecipients", label: "to" },
+    { key: "ccRecipients", label: "cc" },
+    { key: "bccRecipients", label: "bcc" },
+    { key: "replyTo", label: "reply_to" },
+  ];
+
+  const blocked = [];
+
+  for (const { key, label } of fields) {
+    for (const recipient of payload[key] || []) {
+      const address = recipient?.emailAddress?.address;
+      if (address && !isAddressAllowed(address)) {
+        blocked.push(`${label}:${address}`);
+      }
+    }
+  }
+
+  if (blocked.length > 0) {
+    throw new Error(
+      `Recipient(s) not in allowlist: ${blocked.join(", ")}. ` +
+        "Update MS_ALLOWED_TO_ADDRESSES or MS_ALLOWED_TO_DOMAINS to permit them."
+    );
+  }
+}
+
+function hasRecipientFields(payload) {
+  return [
+    "toRecipients",
+    "ccRecipients",
+    "bccRecipients",
+    "replyTo",
+  ].some((key) => key in payload);
+}
+
+// ---------------------------------------------------------------------------
+// Builder helpers
+// ---------------------------------------------------------------------------
 
 function buildRecipients(addresses = []) {
   return addresses.map((address) => ({
@@ -30,6 +132,10 @@ function buildAttachments(attachments = []) {
     contentBytes: attachment.content_bytes_base64,
   }));
 }
+
+// ---------------------------------------------------------------------------
+// Normalizers
+// ---------------------------------------------------------------------------
 
 function normalizeMessage(message) {
   return {
@@ -82,32 +188,36 @@ function safeJsonParse(text) {
   }
 }
 
-function isWithinDateRange(value, { receivedAfter, receivedBefore }) {
-  if (!value) {
-    return false;
+function parseNextLink(nextLink) {
+  try {
+    return new URL(nextLink);
+  } catch {
+    throw new Error("Invalid next_link URL.");
   }
-
-  const ts = Date.parse(value);
-  if (Number.isNaN(ts)) {
-    return false;
-  }
-
-  if (receivedAfter) {
-    const lower = Date.parse(receivedAfter);
-    if (!Number.isNaN(lower) && ts < lower) {
-      return false;
-    }
-  }
-
-  if (receivedBefore) {
-    const upper = Date.parse(receivedBefore);
-    if (!Number.isNaN(upper) && ts > upper) {
-      return false;
-    }
-  }
-
-  return true;
 }
+
+function applyMessageDateFilter(items, { receivedAfter, receivedBefore }) {
+  if (!receivedAfter && !receivedBefore) {
+    return items;
+  }
+
+  return items.filter((item) => {
+    if (!item.receivedDateTime) return false;
+    const ts = Date.parse(item.receivedDateTime);
+    if (Number.isNaN(ts)) return false;
+    if (receivedAfter && ts < Date.parse(receivedAfter)) return false;
+    if (receivedBefore && ts > Date.parse(receivedBefore)) return false;
+    return true;
+  });
+}
+
+function chunkSummary(nextExpectedRanges) {
+  return Array.isArray(nextExpectedRanges) ? nextExpectedRanges : [];
+}
+
+// ---------------------------------------------------------------------------
+// GraphMailClient
+// ---------------------------------------------------------------------------
 
 export class GraphMailClient {
   constructor() {
@@ -156,7 +266,9 @@ export class GraphMailClient {
 
   async request(path, { method = "GET", query, body, headers } = {}) {
     const token = await this.getAccessToken();
-    const url = new URL(`${GRAPH_BASE_URL}${path}`);
+    const url = path.startsWith("http://") || path.startsWith("https://")
+      ? new URL(path)
+      : new URL(`${GRAPH_BASE_URL}${path}`);
 
     if (query) {
       for (const [key, value] of Object.entries(query)) {
@@ -185,13 +297,36 @@ export class GraphMailClient {
     const json = safeJsonParse(text);
 
     if (!response.ok) {
+      // Wrap Graph error to avoid leaking internal API structure
+      const graphCode = json?.error?.code || "GraphError";
       const graphMessage = json?.error?.message || response.statusText;
-      const graphCode = json?.error?.code;
-      throw new Error(`Graph request failed (${response.status}${graphCode ? ` ${graphCode}` : ""}): ${graphMessage}`);
+      throw new Error(`[${graphCode}] ${graphMessage}`);
     }
 
     return json;
   }
+
+  async uploadOpaqueUrl(uploadUrl, { method = "PUT", body, headers } = {}) {
+    const response = await fetch(uploadUrl, {
+      method,
+      headers,
+      body,
+    });
+
+    if (response.status === 200 || response.status === 201 || response.status === 202) {
+      const text = await response.text();
+      return safeJsonParse(text);
+    }
+
+    const text = await response.text();
+    const json = safeJsonParse(text);
+    const message = json?.error?.message || response.statusText;
+    throw new Error(`Attachment upload failed (${response.status}): ${message}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Read operations
+  // -------------------------------------------------------------------------
 
   listMailFolders({ includeHidden = false, top = 50 } = {}) {
     return this.request(`/users/${encodeURIComponent(this.mailboxUser)}/mailFolders`, {
@@ -241,6 +376,16 @@ export class GraphMailClient {
     };
   }
 
+  async listMessagesByNextLink(nextLink) {
+    const response = await this.request(parseNextLink(nextLink).toString());
+
+    return {
+      count: response.value.length,
+      nextLink: response["@odata.nextLink"] || null,
+      messages: response.value.map(normalizeMessage),
+    };
+  }
+
   async getMessage(messageId) {
     const response = await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}`, {
       query: {
@@ -251,16 +396,34 @@ export class GraphMailClient {
     return normalizeMessage(response);
   }
 
+  /**
+   * Search messages using Graph $search.
+   *
+   * Date filtering is done server-side via $filter when possible.
+   * Graph does not allow combining $search and $filter in the same request,
+   * so we append date predicates as KQL clauses inside the $search query
+   * and then post-filter locally as a safety net to ensure correctness.
+   */
   async searchMessages({ queryText, top = 20, skip = 0, folderId, receivedAfter, receivedBefore } = {}) {
+    // Build KQL query: Graph $search uses KQL syntax.
+    // Appending received date constraints keeps filtering on the server side.
+    let kql = `"${queryText.replace(/"/g, '\\"')}"`;
+    if (receivedAfter) {
+      // KQL: received>=2026-01-01
+      kql += ` received>=${receivedAfter.split("T")[0]}`;
+    }
+    if (receivedBefore) {
+      kql += ` received<=${receivedBefore.split("T")[0]}`;
+    }
+
     const path = folderId
       ? `/users/${encodeURIComponent(this.mailboxUser)}/mailFolders/${encodeURIComponent(folderId)}/messages`
       : `/users/${encodeURIComponent(this.mailboxUser)}/messages`;
 
     const response = await this.request(path, {
       query: {
-        $top: top + skip,
-        $skip: skip,
-        $search: `"${queryText.replace(/"/g, '\\"')}"`,
+        $top: Math.min(top + skip, 100),
+        $search: kql,
         $select: "id,subject,from,sender,toRecipients,ccRecipients,isRead,importance,receivedDateTime,sentDateTime,bodyPreview,conversationId,parentFolderId,webLink,hasAttachments,internetMessageId",
       },
       headers: {
@@ -268,10 +431,27 @@ export class GraphMailClient {
       },
     });
 
-    const filtered = (response.value || []).filter((item) =>
-      (!receivedAfter && !receivedBefore) ||
-      isWithinDateRange(item.receivedDateTime, { receivedAfter, receivedBefore })
-    );
+    // Post-filter as safety net (KQL date granularity is day-level)
+    const items = response.value || [];
+    const filtered = applyMessageDateFilter(items, { receivedAfter, receivedBefore });
+    const paged = filtered.slice(skip, skip + top);
+
+    return {
+      count: paged.length,
+      nextLink: response["@odata.nextLink"] || null,
+      messages: paged.map(normalizeMessage),
+    };
+  }
+
+  async searchMessagesByNextLink(nextLink, { receivedAfter, receivedBefore } = {}) {
+    const response = await this.request(parseNextLink(nextLink).toString(), {
+      headers: {
+        ConsistencyLevel: "eventual",
+      },
+    });
+
+    const items = response.value || [];
+    const filtered = applyMessageDateFilter(items, { receivedAfter, receivedBefore });
 
     return {
       count: filtered.length,
@@ -304,7 +484,93 @@ export class GraphMailClient {
     return normalizeAttachment(response);
   }
 
+  async addAttachment(messageId, attachment) {
+    const response = await this.request(
+      `/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}/attachments`,
+      {
+        method: "POST",
+        body: {
+          "@odata.type": "#microsoft.graph.fileAttachment",
+          name: attachment.name,
+          contentType: attachment.content_type || "application/octet-stream",
+          contentBytes: attachment.content_bytes_base64,
+        },
+      }
+    );
+
+    return normalizeAttachment(response);
+  }
+
+  async createAttachmentUploadSession(messageId, input) {
+    const response = await this.request(
+      `/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}/attachments/createUploadSession`,
+      {
+        method: "POST",
+        body: {
+          AttachmentItem: {
+            attachmentType: "file",
+            name: input.name,
+            size: input.size_bytes,
+            ...(input.content_type ? { contentType: input.content_type } : {}),
+            ...(input.is_inline !== undefined ? { isInline: input.is_inline } : {}),
+            ...(input.content_id ? { contentId: input.content_id } : {}),
+          },
+        },
+      }
+    );
+
+    return {
+      uploadUrl: response.uploadUrl,
+      expirationDateTime: response.expirationDateTime,
+      nextExpectedRanges: chunkSummary(response.nextExpectedRanges),
+      recommendedChunkSizeBytes: MAX_CHUNK_BYTES,
+    };
+  }
+
+  async uploadAttachmentChunk(uploadUrl, input) {
+    const binary = Buffer.from(input.content_bytes_base64, "base64");
+
+    if (binary.length === 0) {
+      throw new Error("content_bytes_base64 decoded to an empty chunk.");
+    }
+
+    if (binary.length > MAX_CHUNK_BYTES) {
+      throw new Error(`Chunk too large: maximum supported chunk size is ${MAX_CHUNK_BYTES} bytes.`);
+    }
+
+    const expectedLength = input.end_byte - input.start_byte + 1;
+    if (expectedLength !== binary.length) {
+      throw new Error(`Chunk length mismatch: expected ${expectedLength} bytes, got ${binary.length}.`);
+    }
+
+    const response = await this.uploadOpaqueUrl(uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Length": String(binary.length),
+        "Content-Range": `bytes ${input.start_byte}-${input.end_byte}/${input.total_bytes}`,
+      },
+      body: binary,
+    });
+
+    return response?.id
+      ? {
+          status: "completed",
+          attachment: normalizeAttachment(response),
+        }
+      : {
+          status: "in_progress",
+          nextExpectedRanges: chunkSummary(response?.nextExpectedRanges),
+          expirationDateTime: response?.expirationDateTime || null,
+        };
+  }
+
+  // -------------------------------------------------------------------------
+  // Write operations — all enforce recipient allowlist
+  // -------------------------------------------------------------------------
+
   async sendMail(payload) {
+    assertRecipientsAllowed(payload);
+
     await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/sendMail`, {
       method: "POST",
       body: {
@@ -317,6 +583,8 @@ export class GraphMailClient {
   }
 
   async createDraft(payload) {
+    assertRecipientsAllowed(payload);
+
     const response = await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages`, {
       method: "POST",
       body: payload,
@@ -326,6 +594,10 @@ export class GraphMailClient {
   }
 
   async updateDraft(messageId, payload) {
+    if (hasRecipientFields(payload)) {
+      assertRecipientsAllowed(payload);
+    }
+
     const response = await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}`, {
       method: "PATCH",
       body: payload,
@@ -336,24 +608,53 @@ export class GraphMailClient {
 
   async replyToMessage(messageId, { comment, body }) {
     if (body) {
-      const draft = await this.request(
-        `/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}/createReply`,
-        {
+      // Two-step: createReply draft → patch body → send
+      // Draft is cleaned up automatically on send; on failure it remains in Drafts.
+      let draftId;
+      try {
+        const draft = await this.request(
+          `/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}/createReply`,
+          { method: "POST" }
+        );
+        draftId = draft.id;
+
+        assertRecipientsAllowed(draft);
+
+        await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(draftId)}`, {
+          method: "PATCH",
+          body: { body },
+        });
+
+        await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(draftId)}/send`, {
           method: "POST",
+        });
+      } catch (err) {
+        // Best-effort cleanup: delete the orphaned draft if send failed
+        if (draftId) {
+          await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(draftId)}`, {
+            method: "DELETE",
+          }).catch(() => {});
+        }
+        throw err;
+      }
+    } else {
+      const original = await this.request(
+        `/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}`,
+        {
+          query: {
+            $select: "replyTo,from,sender,toRecipients,ccRecipients,bccRecipients",
+          },
         }
       );
 
-      await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(draft.id)}`, {
-        method: "PATCH",
-        body: {
-          body,
-        },
-      });
+      const replyPayload = {
+        toRecipients: original.replyTo?.length
+          ? original.replyTo
+          : [original.from || original.sender].filter(Boolean),
+      };
 
-      await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(draft.id)}/send`, {
-        method: "POST",
-      });
-    } else {
+      assertRecipientsAllowed(replyPayload);
+
       await this.request(`/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}/reply`, {
         method: "POST",
         body: { comment: comment || "" },
@@ -388,6 +689,10 @@ export class GraphMailClient {
 
     return { status: "deleted" };
   }
+
+  // -------------------------------------------------------------------------
+  // Payload builder (shared by send/draft tools)
+  // -------------------------------------------------------------------------
 
   buildMessagePayload(input) {
     return {
