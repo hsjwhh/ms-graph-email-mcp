@@ -1,4 +1,5 @@
 import "dotenv/config";
+import pdfParse from "pdf-parse";
 
 const DEFAULT_SCOPE = "https://graph.microsoft.com/.default";
 const DEFAULT_AUTHORITY_HOST = "https://login.microsoftonline.com";
@@ -215,6 +216,94 @@ function chunkSummary(nextExpectedRanges) {
   return Array.isArray(nextExpectedRanges) ? nextExpectedRanges : [];
 }
 
+function normalizeMailFolder(folder) {
+  return {
+    id: folder.id,
+    displayName: folder.displayName,
+    parentFolderId: folder.parentFolderId || null,
+    childFolderCount: folder.childFolderCount ?? null,
+    totalItemCount: folder.totalItemCount ?? null,
+    unreadItemCount: folder.unreadItemCount ?? null,
+    isHidden: folder.isHidden ?? false,
+  };
+}
+
+function inferAttachmentKind(attachment) {
+  const name = (attachment.name || "").toLowerCase();
+  const contentType = (attachment.contentType || "").toLowerCase();
+
+  if (contentType.includes("pdf") || name.endsWith(".pdf")) {
+    return "pdf";
+  }
+
+  if (
+    contentType.includes("markdown") ||
+    name.endsWith(".md") ||
+    name.endsWith(".markdown")
+  ) {
+    return "markdown";
+  }
+
+  if (contentType.includes("json") || name.endsWith(".json")) {
+    return "json";
+  }
+
+  if (
+    contentType.startsWith("text/") ||
+    name.endsWith(".txt") ||
+    name.endsWith(".csv") ||
+    name.endsWith(".log")
+  ) {
+    return "text";
+  }
+
+  return "unsupported";
+}
+
+async function extractAttachmentText(attachment) {
+  const base64 = attachment.contentBytesBase64;
+  if (!base64) {
+    throw new Error("Attachment content is missing.");
+  }
+
+  const buffer = Buffer.from(base64, "base64");
+  const kind = inferAttachmentKind(attachment);
+
+  switch (kind) {
+    case "markdown":
+    case "text":
+      return {
+        kind,
+        text: buffer.toString("utf8"),
+      };
+
+    case "json": {
+      const raw = buffer.toString("utf8");
+      return {
+        kind,
+        text: JSON.stringify(JSON.parse(raw), null, 2),
+      };
+    }
+
+    case "pdf": {
+      const parsed = await pdfParse(buffer);
+      return {
+        kind,
+        text: (parsed.text || "").trim(),
+        metadata: {
+          pages: parsed.numpages || null,
+          info: parsed.info || null,
+        },
+      };
+    }
+
+    default:
+      throw new Error(
+        `Unsupported attachment type for text extraction: ${attachment.contentType || attachment.name || "unknown"}`
+      );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // GraphMailClient
 // ---------------------------------------------------------------------------
@@ -335,6 +424,63 @@ export class GraphMailClient {
         includeHiddenFolders: includeHidden,
       },
     });
+  }
+
+  async listChildMailFolders(parentFolderId = "inbox", { includeHidden = false, top = 200 } = {}) {
+    const response = await this.request(
+      `/users/${encodeURIComponent(this.mailboxUser)}/mailFolders/${encodeURIComponent(parentFolderId)}/childFolders`,
+      {
+        query: {
+          $top: top,
+          includeHiddenFolders: includeHidden,
+          $select: "id,displayName,parentFolderId,childFolderCount,totalItemCount,unreadItemCount,isHidden",
+        },
+      }
+    );
+
+    return {
+      count: response.value.length,
+      nextLink: response["@odata.nextLink"] || null,
+      folders: response.value.map(normalizeMailFolder),
+    };
+  }
+
+  async createMailFolder({ displayName, parentFolderId = "inbox", isHidden = false }) {
+    const response = await this.request(
+      `/users/${encodeURIComponent(this.mailboxUser)}/mailFolders/${encodeURIComponent(parentFolderId)}/childFolders`,
+      {
+        method: "POST",
+        body: {
+          displayName,
+          isHidden,
+        },
+      }
+    );
+
+    return normalizeMailFolder(response);
+  }
+
+  async ensureMailFolder({ displayName, parentFolderId = "inbox", isHidden = false }) {
+    const existing = await this.listChildMailFolders(parentFolderId, {
+      includeHidden: true,
+      top: 200,
+    });
+
+    const matched = existing.folders.find(
+      (folder) => folder.displayName.toLowerCase() === displayName.toLowerCase()
+    );
+
+    if (matched) {
+      return {
+        created: false,
+        folder: matched,
+      };
+    }
+
+    return {
+      created: true,
+      folder: await this.createMailFolder({ displayName, parentFolderId, isHidden }),
+    };
   }
 
   async listMessages({
@@ -465,7 +611,7 @@ export class GraphMailClient {
       `/users/${encodeURIComponent(this.mailboxUser)}/messages/${encodeURIComponent(messageId)}/attachments`,
       {
         query: {
-          $select: "id,name,contentType,size,isInline,lastModifiedDateTime,contentId",
+          $select: "id,name,contentType,size,isInline,lastModifiedDateTime",
         },
       }
     );
@@ -482,6 +628,21 @@ export class GraphMailClient {
     );
 
     return normalizeAttachment(response);
+  }
+
+  async readAttachmentText(messageId, attachmentId) {
+    const attachment = await this.getAttachment(messageId, attachmentId);
+    const extracted = await extractAttachmentText(attachment);
+
+    return {
+      id: attachment.id,
+      name: attachment.name,
+      contentType: attachment.contentType,
+      size: attachment.size,
+      isInline: attachment.isInline,
+      type: attachment.type,
+      extracted,
+    };
   }
 
   async addAttachment(messageId, attachment) {

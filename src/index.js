@@ -35,6 +35,44 @@ const TOOLS = [
     },
   },
   {
+    name: "list_child_mail_folders",
+    description: "List child folders under a parent mail folder such as inbox or a custom folder id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        parent_folder_id: { type: "string", default: "inbox" },
+        include_hidden: { type: "boolean", default: false },
+        top: { type: "integer", minimum: 1, maximum: 200, default: 200 },
+      },
+    },
+  },
+  {
+    name: "create_mail_folder",
+    description: "Create a child mail folder under a parent folder such as inbox.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        display_name: { type: "string" },
+        parent_folder_id: { type: "string", default: "inbox" },
+        is_hidden: { type: "boolean", default: false },
+      },
+      required: ["display_name"],
+    },
+  },
+  {
+    name: "ensure_mail_folder",
+    description: "Ensure a child mail folder exists under the given parent folder. Returns the existing folder if already present.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        display_name: { type: "string" },
+        parent_folder_id: { type: "string", default: "inbox" },
+        is_hidden: { type: "boolean", default: false },
+      },
+      required: ["display_name"],
+    },
+  },
+  {
     name: "list_messages",
     description: "List recent messages in a mail folder such as inbox, drafts, sentitems, or deleteditems. Prefer next_link pagination over manual skip.",
     inputSchema: {
@@ -126,6 +164,18 @@ const TOOLS = [
   {
     name: "download_attachment",
     description: "Download a message attachment. File attachments include base64 content in contentBytesBase64.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_id: { type: "string" },
+        attachment_id: { type: "string" },
+      },
+      required: ["message_id", "attachment_id"],
+    },
+  },
+  {
+    name: "read_attachment_text",
+    description: "Download an attachment and extract readable text for markdown, JSON, plain text, and PDF files.",
     inputSchema: {
       type: "object",
       properties: {
@@ -409,6 +459,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           top: args.top ?? 50,
         }));
 
+      case "list_child_mail_folders":
+        return responseJson(await client.listChildMailFolders(args.parent_folder_id ?? "inbox", {
+          includeHidden: args.include_hidden ?? false,
+          top: args.top ?? 200,
+        }));
+
+      case "create_mail_folder":
+        return responseJson(await client.createMailFolder({
+          displayName: args.display_name,
+          parentFolderId: args.parent_folder_id ?? "inbox",
+          isHidden: args.is_hidden ?? false,
+        }));
+
+      case "ensure_mail_folder":
+        return responseJson(await client.ensureMailFolder({
+          displayName: args.display_name,
+          parentFolderId: args.parent_folder_id ?? "inbox",
+          isHidden: args.is_hidden ?? false,
+        }));
+
       case "list_messages":
         return responseJson(await client.listMessages({
           folderId: args.folder_id ?? "inbox",
@@ -446,6 +516,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "download_attachment":
         return responseJson(await client.getAttachment(args.message_id, args.attachment_id));
+
+      case "read_attachment_text":
+        return responseJson(await client.readAttachmentText(args.message_id, args.attachment_id));
 
       case "attach_small_file":
         return responseJson(await client.addAttachment(args.message_id, {
